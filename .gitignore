@@ -1,15 +1,14 @@
-# Build artifacts
+# Kernel build artifacts
 *.o
 *.ko
-*.a
-*.so
+*.dwo
+*.mod
+*.mod.c
+*.order
 *.cmd
 *.d
-*.dtb
-*.img
-*.bin
-*.elf
-*.map
+*.a
+*.so
 
 # Kernel generated files
 vmlinux
@@ -17,7 +16,15 @@ System.map
 Module.symvers
 modules.order
 
-# Buildroot/generated output
+# Device Tree / boot artifacts
+*.dtb
+*.dtbo
+*.img
+*.bin
+*.elf
+zImage
+
+# Buildroot generated output
 output/
 build/
 staging/
@@ -25,7 +32,7 @@ host/
 target/
 images/
 
-# Editor / OS files
+# Editor / temporary files
 *~
 *.swp
 *.swo

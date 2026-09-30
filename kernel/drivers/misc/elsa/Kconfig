@@ -1,0 +1,6 @@
+config ELSA_GPIO
+	tristate "ELSA gpio learning"
+	depends on GPIOLIB && OF
+	help
+	    Just for learning
+

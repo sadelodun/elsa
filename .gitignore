@@ -1,0 +1,34 @@
+# Build artifacts
+*.o
+*.ko
+*.a
+*.so
+*.cmd
+*.d
+*.dtb
+*.img
+*.bin
+*.elf
+*.map
+
+# Kernel generated files
+vmlinux
+System.map
+Module.symvers
+modules.order
+
+# Buildroot/generated output
+output/
+build/
+staging/
+host/
+target/
+images/
+
+# Editor / OS files
+*~
+*.swp
+*.swo
+.vscode/
+.idea/
+.DS_Store

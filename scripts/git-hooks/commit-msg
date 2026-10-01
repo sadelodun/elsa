@@ -1,0 +1,21 @@
+#!/bin/sh
+
+set -u
+
+commit_msg="$1"
+
+echo "==> Checking commit message"
+
+if ! grep -q '^Signed-off-by: ' "$commit_msg"; then
+	echo "ERROR: commit message is missing Signed-off-by:"
+	echo "Use: git commit -s"
+	exit 1
+fi
+
+if [ "$(grep '^Signed-off-by: ' "$commit_msg" | sort | uniq -c | awk '$1 > 1 {print}')" ]; then
+	echo "ERROR: duplicate Signed-off-by lines."
+	exit 1
+fi
+
+echo "==> Commit message checks passed."
+exit 0

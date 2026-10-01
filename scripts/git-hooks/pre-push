@@ -1,0 +1,13 @@
+#!/bin/sh
+
+set -u
+
+echo "==> ELSA pre-push check"
+
+if ! git diff --check origin/master...HEAD; then
+	echo "ERROR: whitespace errors detected in commits being pushed."
+	exit 1
+fi
+
+echo "==> Pre-push checks passed."
+exit 0

@@ -4,7 +4,10 @@
 #include <linux/fs.h>
 #include <linux/gpio/consumer.h>
 #include <linux/kernel.h>
-#include <linux/miscdevice.h>
+#include <linux/of.h>
+#include <linux/device.h>
+#include <linux/kdev_t.h>
+#include <linux/cdev.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
@@ -15,37 +18,37 @@
 struct elsa_gpio {
 	struct device *dev;
 	struct gpio_desc *gpin;
-	struct miscdevice miscdev;
+
+	/* Protects state and GPIO operations. */
 	struct mutex lock;
 	bool state;
+
+	dev_t devt;
+	struct cdev cdev;
+	struct class *class;
+	struct device *device;
 };
 
-static struct elsa_gpio *elsa_gpio_from_file(struct file *file)
-{
-	struct miscdevice *miscdev = file->private_data;
-
-	return container_of(miscdev, struct elsa_gpio, miscdev);
-};
-
-static ssize_t elsa_gpio_read(struct file *file, char __user *buf,
-		size_t count, loff_t *ppos)
+static int elsa_gpio_open(struct inode *inode, struct file *file)
 {
 	struct elsa_gpio *eg;
-	char state[3];
-	int value;
-	int len;
 
-	eg = elsa_gpio_from_file(file);
+	eg = container_of(inode->i_cdev, struct elsa_gpio, cdev);
+	file->private_data = eg;
+
+	return 0;
+}
+
+static ssize_t elsa_gpio_read(struct file *file, char __user *buf,
+			      size_t count, loff_t *ppos)
+{
+	struct elsa_gpio *eg = file->private_data;
+	char state[3];
+	int len;
 
 	mutex_lock(&eg->lock);
 
-	value = gpiod_get_value_cansleep(eg->gpin);
-	if (value < 0) {
-		mutex_unlock(&eg->lock);
-		return value;
-	}
-
-	len = scnprintf(state, sizeof(state), "%d\n", value);
+	len = scnprintf(state, sizeof(state), "%d\n", eg->state);
 
 	mutex_unlock(&eg->lock);
 
@@ -53,9 +56,9 @@ static ssize_t elsa_gpio_read(struct file *file, char __user *buf,
 }
 
 static ssize_t elsa_gpio_write(struct file *file, const char __user *buf,
-		size_t count, loff_t *ppos)
+			       size_t count, loff_t *ppos)
 {
-	struct elsa_gpio *eg = elsa_gpio_from_file(file);
+	struct elsa_gpio *eg = file->private_data;
 	char command[8];
 	char *cmd;
 
@@ -69,32 +72,30 @@ static ssize_t elsa_gpio_write(struct file *file, const char __user *buf,
 
 	cmd = strim(command);
 
+	mutex_lock(&eg->lock);
+
 	if (!strcmp(cmd, "0")) {
-		mutex_lock(&eg->lock);
 		gpiod_set_value_cansleep(eg->gpin, 0);
 		eg->state = false;
-		mutex_unlock(&eg->lock);
 	} else if (!strcmp(cmd, "1")) {
-		mutex_lock(&eg->lock);
 		gpiod_set_value_cansleep(eg->gpin, 1);
 		eg->state = true;
-		mutex_unlock(&eg->lock);
 	} else if (!strcmp(cmd, "t") || !strcmp(cmd, "T")) {
-		mutex_lock(&eg->lock);
 		eg->state = !eg->state;
 		gpiod_set_value_cansleep(eg->gpin, eg->state);
-
-		mutex_unlock(&eg->lock);
 	} else {
+		mutex_unlock(&eg->lock);
 		return -EINVAL;
 	}
+
+	mutex_unlock(&eg->lock);
 
 	return count;
 }
 
-
 static const struct file_operations elsa_gpio_fops = {
 	.owner = THIS_MODULE,
+	.open = elsa_gpio_open,
 	.read = elsa_gpio_read,
 	.write = elsa_gpio_write,
 };
@@ -106,45 +107,87 @@ static int elsa_gpio_probe(struct platform_device *pdev)
 
 	eg = devm_kzalloc(&pdev->dev, sizeof(*eg), GFP_KERNEL);
 	if (!eg)
-		return - ENOMEM;
+		return -ENOMEM;
 
 	mutex_init(&eg->lock);
 
 	eg->dev = &pdev->dev;
 
-	eg->gpin = devm_gpiod_get(&pdev->dev, "gpin", GPIOD_OUT_LOW);
-	if(IS_ERR(eg->gpin))
+	eg->gpin = devm_gpiod_get(&pdev->dev, "gpin", GPIOD_OUT_HIGH);
+	if (IS_ERR(eg->gpin))
 		return dev_err_probe(&pdev->dev, PTR_ERR(eg->gpin),
-				"failed to get GPIO\n");
-
-	gpiod_set_value_cansleep(eg->gpin, 1);
+				     "failed to get GPIO\n");
 	eg->state = true;
 
-	eg->miscdev.minor = MISC_DYNAMIC_MINOR;
-	eg->miscdev.name = "elsa_gpio";
-	eg->miscdev.fops = &elsa_gpio_fops;
-	eg->miscdev.parent = &pdev->dev;
-
-	ret = misc_register(&eg->miscdev);
+	ret = alloc_chrdev_region(&eg->devt, 0, 1, "elsa_gpio");
 	if (ret) {
 		dev_err(&pdev->dev,
-			"failed to register /dev/elsa_gpio: %d\n", ret);
+			"failed to allocate character device number: %d\n",
+			ret);
+
 		return ret;
+	}
+
+	cdev_init(&eg->cdev, &elsa_gpio_fops);
+	eg->cdev.owner = THIS_MODULE;
+
+	cdev_set_parent(&eg->cdev, &pdev->dev.kobj);
+
+	ret = cdev_add(&eg->cdev, eg->devt, 1);
+	if (ret) {
+		dev_err(&pdev->dev,
+			"failed to add character device: %d\n", ret);
+
+		goto err_unregister_chrdev;
+	}
+
+	eg->class = class_create("elsa_gpio");
+	if (IS_ERR(eg->class)) {
+		ret = PTR_ERR(eg->class);
+		dev_err(&pdev->dev,
+			"failed to create device class: %d\n", ret);
+		goto err_cdev_del;
+	}
+
+	eg->device = device_create(eg->class, &pdev->dev, eg->devt, eg,
+				   "elsa_gpio");
+	if (IS_ERR(eg->device)) {
+		ret = PTR_ERR(eg->device);
+		dev_err(&pdev->dev,
+			"failed to create device: %d\n", ret);
+		goto err_class_destroy;
 	}
 
 	platform_set_drvdata(pdev, eg);
 
-	dev_info(&pdev->dev, "ELSA GPIO registered as /dev/elsa_gpio\n");
+	dev_info(&pdev->dev,
+		 "ELSA GPIO registered as /dev/elsa_gpio (major %u, minor %u)\n",
+		  MAJOR(eg->devt), MINOR(eg->devt));
+
 	dev_info(&pdev->dev, "GPIO is ON\n");
 
 	return 0;
+
+err_class_destroy:
+	class_destroy(eg->class);
+
+err_cdev_del:
+	cdev_del(&eg->cdev);
+
+err_unregister_chrdev:
+	unregister_chrdev_region(eg->devt, 1);
+
+	return ret;
 }
 
 static void elsa_gpio_remove(struct platform_device *pdev)
 {
 	struct elsa_gpio *eg = platform_get_drvdata(pdev);
 
-	misc_deregister(&eg->miscdev);
+	device_destroy(eg->class, eg->devt);
+	class_destroy(eg->class);
+	cdev_del(&eg->cdev);
+	unregister_chrdev_region(eg->devt, 1);
 
 	dev_info(&pdev->dev, "ELSA GPIO removed\n");
 }
@@ -170,4 +213,3 @@ module_platform_driver(elsa_gpio_driver);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Sunday");
 MODULE_DESCRIPTION("ELSA GPIO character-device learning driver");
-

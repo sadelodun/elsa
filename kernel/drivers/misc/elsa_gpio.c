@@ -14,6 +14,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
+#include <uapi/linux/elsa_gpio.h>
 
 struct elsa_gpio {
 	struct device *dev;
@@ -93,11 +94,54 @@ static ssize_t elsa_gpio_write(struct file *file, const char __user *buf,
 	return count;
 }
 
+static long elsa_gpio_ioctl(struct file *file, unsigned int cmd,
+			    unsigned long arg)
+{
+	struct elsa_gpio *eg = file->private_data;
+	__u32 value;
+
+	switch (cmd) {
+	case ELSA_GPIO_SET:
+		if (get_user(value, (__u32 __user *)arg))
+			return -EFAULT;
+
+		if (value > 1)
+			return -EINVAL;
+
+		mutex_lock(&eg->lock);
+		gpiod_set_value_cansleep(eg->gpin, value);
+		eg->state = value;
+		mutex_unlock(&eg->lock);
+
+		return 0;
+
+	case ELSA_GPIO_GET:
+		mutex_lock(&eg->lock);
+		value = eg->state;
+		mutex_unlock(&eg->lock);
+
+		return put_user(value, (__u32 __user *)arg);
+
+	case ELSA_GPIO_TOGGLE:
+		mutex_lock(&eg->lock);
+		value = !eg->state;
+		gpiod_set_value_cansleep(eg->gpin, value);
+		eg->state = value;
+		mutex_unlock(&eg->lock);
+
+		return 0;
+
+	default:
+		return -ENOTTY;
+	}
+}
+
 static const struct file_operations elsa_gpio_fops = {
 	.owner = THIS_MODULE,
 	.open = elsa_gpio_open,
 	.read = elsa_gpio_read,
 	.write = elsa_gpio_write,
+	.unlocked_ioctl = elsa_gpio_ioctl,
 };
 
 static int elsa_gpio_probe(struct platform_device *pdev)
